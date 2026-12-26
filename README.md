@@ -113,10 +113,12 @@ The task will not run before the specified time.
 ### Add a recurring task
 
 ```bash
-jptq interval <queue_file> <interval_minutes> <task_id> <command...>
+jptq interval <queue_file> [--at "YYYY-MM-DD HH:MM:SS"] <interval_minutes> <task_id> <command...>
 ```
 
-After each successful completion, the task is automatically requeued with the given interval.
+After each successful completion, the task is automatically requeued for the next slot on its own grid: its scheduled time plus whole intervals. Runs therefore keep their time of day (or minute of the hour), however long a run takes; when the consumer was down, missed slots are skipped and the task runs once, then returns to its grid. A failed run retries with backoff, and the grid then continues from the retry time.
+
+`--at` sets the first run, and with it the grid (times are UTC, like all scheduling): `jptq interval q.db3 --at "2026-12-27 10:30:00" 1440 cleanup ./cleanup.sh` runs daily at 10:30 UTC. Without it the task first runs now.
 
 ### Delete a task
 

@@ -292,6 +292,41 @@ test_consume_recurring() {
     fi
 }
 
+test_consume_recurring_keeps_grid() {
+    echo "TEST: recurring task keeps its grid"
+    local db
+    db=$(new_db)
+
+    "$JPTQ" interval "$db" 60 grid1 "true" > /dev/null
+    # due 150 minutes ago (e.g. the consumer was down): runs once, then the next slot is
+    # 180 minutes after the original time, not 60 minutes after the run
+    "$SQLITE3" "$db" "UPDATE tasks SET scheduled_at = strftime('%Y-%m-%d %H:%M:%S', 'now', '-150 minutes') WHERE id = 'grid1';"
+    local due expected
+    due=$(db_field "$db" "scheduled_at" "grid1")
+    expected=$("$SQLITE3" "$db" "SELECT strftime('%Y-%m-%d %H:%M:%S', '${due}', '+180 minutes');")
+
+    "$JPTQ" consume "$db" 0.01 &
+    local consumer_pid=$!
+    sleep 2
+    kill "$consumer_pid" 2>/dev/null || true
+    wait "$consumer_pid" 2>/dev/null || true
+
+    assert_eq "recurring task re-queued" "queued" "$(db_state "$db" "grid1")"
+    assert_eq "next run on the grid" "$expected" "$(db_field "$db" "scheduled_at" "grid1")"
+}
+
+test_add_recurring_task_with_at() {
+    echo "TEST: add recurring task with --at"
+    local db
+    db=$(new_db)
+
+    local out
+    out=$("$JPTQ" interval "$db" --at "2099-01-01 10:30:00" 1440 r_at echo daily)
+    assert_contains "interval add confirmation" "Added recurring task: r_at" "$out"
+    assert_eq "scheduled_at set correctly" "2099-01-01 10:30:00" "$(db_field "$db" "scheduled_at" "r_at")"
+    assert_eq "interval stored" "1440" "$(db_field "$db" "interval" "r_at")"
+}
+
 test_retry_and_backoff() {
     echo "TEST: retry and backoff"
     local db
@@ -550,6 +585,8 @@ test_pause_and_restore
 test_pause_wrong_state
 test_consume_one_time
 test_consume_recurring
+test_consume_recurring_keeps_grid
+test_add_recurring_task_with_at
 test_retry_and_backoff
 test_max_retries_fail
 test_pause_failed_task

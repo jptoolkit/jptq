@@ -141,8 +141,15 @@ cmd_interval() {
     local db="$1"
     shift
 
+    # Parse --at flag: the first run, and the time of day (or hour) later runs keep
+    local scheduled_at=""
+    if [[ "${1:-}" == "--at" ]]; then
+        scheduled_at="$2"
+        shift 2
+    fi
+
     if [[ $# -lt 3 ]]; then
-        echo "Usage: jptq interval <queue_file> <interval_minutes> <task_id> <command...>" >&2
+        echo "Usage: jptq interval <queue_file> [--at \"YYYY-MM-DD HH:MM:SS\"] <interval_minutes> <task_id> <command...>" >&2
         return 1
     fi
 
@@ -160,10 +167,19 @@ cmd_interval() {
     esc_id="$(sql_escape "$task_id")"
     esc_cmd="$(sql_escape "$command")"
 
+    local sched_clause
+    if [[ -n "$scheduled_at" ]]; then
+        local esc_sched
+        esc_sched="$(sql_escape "$scheduled_at")"
+        sched_clause="'${esc_sched}'"
+    else
+        sched_clause="strftime('%Y-%m-%d %H:%M:%S','now')"
+    fi
+
     local result
     result=$(db_exec "$db" "
-        INSERT INTO tasks (id, command, interval)
-        VALUES ('${esc_id}', '${esc_cmd}', ${interval_min});
+        INSERT INTO tasks (id, command, interval, scheduled_at)
+        VALUES ('${esc_id}', '${esc_cmd}', ${interval_min}, ${sched_clause});
     " 2>&1) || true
 
     if [[ "$result" == *"UNIQUE constraint"* ]]; then
@@ -176,7 +192,7 @@ cmd_interval() {
                 SET state = 'queued',
                     command = '${esc_cmd}',
                     interval = ${interval_min},
-                    scheduled_at = strftime('%Y-%m-%d %H:%M:%S','now'),
+                    scheduled_at = ${sched_clause},
                     retry_count = 0,
                     started_at = NULL,
                     worker_pid = NULL
@@ -369,17 +385,26 @@ run_task() {
             "
             echo "[run] Task ${task_id}: completed"
         else
-            # Recurring task, reschedule
-            db_exec "$db" "
+            # Recurring task, reschedule: the first slot after now on the task's own
+            # grid (its scheduled time + whole intervals), so runs keep their time
+            # of day however long a run takes or the worker was down; missed
+            # slots are skipped, not caught up.
+            local next_at
+            next_at=$(db_query "$db" "
                 UPDATE tasks
                 SET state = 'queued',
                     worker_pid = NULL,
                     started_at = NULL,
                     retry_count = 0,
-                    scheduled_at = strftime('%Y-%m-%d %H:%M:%S', 'now', '+${interval} minutes')
+                    scheduled_at = strftime('%Y-%m-%d %H:%M:%S',
+                        CAST(strftime('%s', scheduled_at) AS INTEGER)
+                        + ((CAST(strftime('%s', 'now') AS INTEGER) - CAST(strftime('%s', scheduled_at) AS INTEGER)) / (${interval} * 60) + 1)
+                        * (${interval} * 60),
+                        'unixepoch')
                 WHERE id = '${esc_id}';
-            "
-            echo "[run] Task ${task_id}: rescheduled (next in ${interval} min)"
+                SELECT scheduled_at FROM tasks WHERE id = '${esc_id}';
+            ")
+            echo "[run] Task ${task_id}: rescheduled (every ${interval} min, next at ${next_at})"
         fi
     else
         local new_retry=$((retry_count + 1))
@@ -473,7 +498,7 @@ jptq - Bash Task Queue Runner
 Usage:
   jptq init <queue_file>
   jptq task <queue_file> [--at "YYYY-MM-DD HH:MM:SS"] <task_id> <command...>
-  jptq interval <queue_file> <interval_minutes> <task_id> <command...>
+  jptq interval <queue_file> [--at "YYYY-MM-DD HH:MM:SS"] <interval_minutes> <task_id> <command...>
   jptq delete <queue_file> <task_id>
   jptq pause <queue_file> <task_id>
   jptq restore <queue_file> <task_id>
@@ -512,7 +537,7 @@ main() {
             cmd_task "$db" "$@"
             ;;
         interval)
-            [[ $# -lt 4 ]] && { echo "Usage: jptq interval <queue_file> <interval_min> <task_id> <command...>" >&2; exit 1; }
+            [[ $# -lt 4 ]] && { echo "Usage: jptq interval <queue_file> [--at ...] <interval_min> <task_id> <command...>" >&2; exit 1; }
             local db="$1"; shift
             cmd_interval "$db" "$@"
             ;;
