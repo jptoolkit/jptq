@@ -48,7 +48,7 @@ compute_backoff() {
 
 # The schema version lives in SQLite's PRAGMA user_version. Each migration
 # runs in its own transaction together with the version bump.
-SCHEMA_VERSION=1
+SCHEMA_VERSION=2
 
 migration_sql() {
     case "$1" in
@@ -65,6 +65,11 @@ migration_sql() {
                 command      TEXT NOT NULL,
                 worker_pid   INTEGER
             );" ;;
+        # The grid of a recurring task, kept apart from scheduled_at so a retry
+        # does not shift it
+        2) echo "
+            ALTER TABLE tasks ADD COLUMN anchor_at TEXT;
+            UPDATE tasks SET anchor_at = scheduled_at WHERE interval IS NOT NULL;" ;;
     esac
 }
 
@@ -227,8 +232,8 @@ cmd_interval() {
 
     local result
     result=$(db_exec "$db" "
-        INSERT INTO tasks (id, command, interval, scheduled_at)
-        VALUES ('${esc_id}', '${esc_cmd}', ${interval_min}, ${sched_clause});
+        INSERT INTO tasks (id, command, interval, scheduled_at, anchor_at)
+        VALUES ('${esc_id}', '${esc_cmd}', ${interval_min}, ${sched_clause}, ${sched_clause});
     " 2>&1) || true
 
     if [[ "$result" == *"UNIQUE constraint"* ]]; then
@@ -242,6 +247,7 @@ cmd_interval() {
                     command = '${esc_cmd}',
                     interval = ${interval_min},
                     scheduled_at = ${sched_clause},
+                    anchor_at = ${sched_clause},
                     retry_count = 0,
                     started_at = NULL,
                     worker_pid = NULL
@@ -435,9 +441,9 @@ run_task() {
             echo "[run] Task ${task_id}: completed"
         else
             # Recurring task, reschedule: the first slot after now on the task's own
-            # grid (its scheduled time + whole intervals), so runs keep their time
-            # of day however long a run takes or the worker was down; missed
-            # slots are skipped, not caught up.
+            # grid (anchor_at + whole intervals), so runs keep their time of day
+            # however long a run takes, the worker was down or a run was retried;
+            # missed slots are skipped, not caught up.
             local next_at
             next_at=$(db_query "$db" "
                 UPDATE tasks
@@ -445,9 +451,10 @@ run_task() {
                     worker_pid = NULL,
                     started_at = NULL,
                     retry_count = 0,
+                    anchor_at = COALESCE(anchor_at, scheduled_at),
                     scheduled_at = strftime('%Y-%m-%d %H:%M:%S',
-                        CAST(strftime('%s', scheduled_at) AS INTEGER)
-                        + ((CAST(strftime('%s', 'now') AS INTEGER) - CAST(strftime('%s', scheduled_at) AS INTEGER)) / (${interval} * 60) + 1)
+                        CAST(strftime('%s', COALESCE(anchor_at, scheduled_at)) AS INTEGER)
+                        + ((CAST(strftime('%s', 'now') AS INTEGER) - CAST(strftime('%s', COALESCE(anchor_at, scheduled_at)) AS INTEGER)) / (${interval} * 60) + 1)
                         * (${interval} * 60),
                         'unixepoch')
                 WHERE id = '${esc_id}';

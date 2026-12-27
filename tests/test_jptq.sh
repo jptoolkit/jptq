@@ -300,7 +300,7 @@ test_consume_recurring_keeps_grid() {
     "$JPTQ" interval "$db" 60 grid1 "true" > /dev/null
     # due 150 minutes ago (e.g. the consumer was down): runs once, then the next slot is
     # 180 minutes after the original time, not 60 minutes after the run
-    "$SQLITE3" "$db" "UPDATE tasks SET scheduled_at = strftime('%Y-%m-%d %H:%M:%S', 'now', '-150 minutes') WHERE id = 'grid1';"
+    "$SQLITE3" "$db" "UPDATE tasks SET scheduled_at = strftime('%Y-%m-%d %H:%M:%S', 'now', '-150 minutes'), anchor_at = strftime('%Y-%m-%d %H:%M:%S', 'now', '-150 minutes') WHERE id = 'grid1';"
     local due expected
     due=$(db_field "$db" "scheduled_at" "grid1")
     expected=$("$SQLITE3" "$db" "SELECT strftime('%Y-%m-%d %H:%M:%S', '${due}', '+180 minutes');")
@@ -565,11 +565,46 @@ test_scheduled_at_future() {
     assert_eq "future task not consumed" "queued" "$state"
 }
 
+test_consume_recurring_retry_keeps_grid() {
+    echo "TEST: a retried recurring task returns to its grid"
+    local db
+    db=$(new_db)
+    "$JPTQ" interval "$db" 60 grid2 "true" > /dev/null
+    # Grid slot 150 min ago, retried 5 min ago, now succeeds
+    "$SQLITE3" "$db" "UPDATE tasks SET anchor_at = strftime('%Y-%m-%d %H:%M:%S', 'now', '-150 minutes'),
+        scheduled_at = strftime('%Y-%m-%d %H:%M:%S', 'now', '-5 minutes'), retry_count = 1 WHERE id = 'grid2';"
+    local anchor expected
+    anchor=$(db_field "$db" "anchor_at" "grid2")
+    expected=$("$SQLITE3" "$db" "SELECT strftime('%Y-%m-%d %H:%M:%S', '${anchor}', '+180 minutes');")
+
+    timeout 5 "$JPTQ" consume "$db" 0.01 > /dev/null 2>&1 || true
+
+    assert_eq "next run on the original grid" "$expected" "$(db_field "$db" "scheduled_at" "grid2")"
+    assert_eq "grid unchanged" "$anchor" "$(db_field "$db" "anchor_at" "grid2")"
+}
+
+test_migrate_sets_anchor() {
+    echo "TEST: migration fills the grid of recurring tasks"
+    local db="${TMPDIR_BASE}/v1_$(date +%s%N).db3"
+    "$SQLITE3" "$db" "CREATE TABLE tasks (
+        id TEXT PRIMARY KEY, state TEXT NOT NULL DEFAULT 'queued',
+        created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%S','now')),
+        scheduled_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%S','now')),
+        started_at TEXT, retry_count INTEGER NOT NULL DEFAULT 0, interval INTEGER,
+        command TEXT NOT NULL, worker_pid INTEGER);
+        INSERT INTO tasks (id, command, interval, scheduled_at) VALUES ('rec', 'true', 60, '2026-01-01 06:00:00');
+        INSERT INTO tasks (id, command) VALUES ('once', 'true');
+        PRAGMA user_version = 1;"
+    "$JPTQ" list "$db" > /dev/null
+    assert_eq "recurring task gets its grid" "2026-01-01 06:00:00" "$(db_field "$db" "anchor_at" "rec")"
+    assert_eq "one-time task has no grid" "" "$(db_field "$db" "anchor_at" "once")"
+}
+
 test_schema_version_on_init() {
     echo "TEST: init sets the schema version"
     local db
     db=$(new_db)
-    assert_eq "schema version is current" "1" "$("$SQLITE3" "$db" "PRAGMA user_version;")"
+    assert_eq "schema version is current" "2" "$("$SQLITE3" "$db" "PRAGMA user_version;")"
 }
 
 test_migrate_unversioned_db() {
@@ -585,7 +620,7 @@ test_migrate_unversioned_db() {
     local output
     output=$("$JPTQ" list "$db" 2>&1)
     assert_contains "existing task kept" "old1" "$output"
-    assert_eq "schema version is current" "1" "$("$SQLITE3" "$db" "PRAGMA user_version;")"
+    assert_eq "schema version is current" "2" "$("$SQLITE3" "$db" "PRAGMA user_version;")"
 }
 
 test_newer_schema_refused() {
@@ -635,6 +670,8 @@ test_scheduled_at_future
 test_schema_version_on_init
 test_migrate_unversioned_db
 test_newer_schema_refused
+test_consume_recurring_retry_keeps_grid
+test_migrate_sets_anchor
 
 echo ""
 echo "=== Results: ${PASS} passed, ${FAIL} failed ==="
