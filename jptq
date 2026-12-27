@@ -43,26 +43,75 @@ compute_backoff() {
 }
 
 # ──────────────────────────────────────────────
+# Schema migrations
+# ──────────────────────────────────────────────
+
+# The schema version lives in SQLite's PRAGMA user_version. Each migration
+# runs in its own transaction together with the version bump.
+SCHEMA_VERSION=1
+
+migration_sql() {
+    case "$1" in
+        1) echo "
+            CREATE TABLE IF NOT EXISTS tasks (
+                id           TEXT PRIMARY KEY,
+                state        TEXT NOT NULL DEFAULT 'queued'
+                             CHECK(state IN ('queued','running','completed','failed','paused')),
+                created_at   TEXT NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%S','now')),
+                scheduled_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%S','now')),
+                started_at   TEXT,
+                retry_count  INTEGER NOT NULL DEFAULT 0,
+                interval     INTEGER,
+                command      TEXT NOT NULL,
+                worker_pid   INTEGER
+            );" ;;
+    esac
+}
+
+db_version() {
+    db_query "$1" "PRAGMA user_version;"
+}
+
+db_migrate() {
+    # Bring the database to SCHEMA_VERSION; refuse a newer one.
+    local db="$1" version
+    version=$(db_version "$db")
+    if ! [[ "$version" =~ ^[0-9]+$ ]]; then
+        echo "Error: Cannot read schema version of '${db}': ${version}" >&2
+        return 1
+    fi
+    if (( version > SCHEMA_VERSION )); then
+        echo "Error: Database '${db}' has schema version ${version}, this jptq supports up to ${SCHEMA_VERSION}. Upgrade jptq." >&2
+        return 1
+    fi
+
+    local next result
+    for (( next = version + 1; next <= SCHEMA_VERSION; next++ )); do
+        result=$(db_exec "$db" "
+            BEGIN IMMEDIATE;
+            $(migration_sql "$next")
+            PRAGMA user_version = ${next};
+            COMMIT;
+        ") || true
+        if [[ -n "$result" ]]; then
+            # Another process may have migrated meanwhile
+            if (( $(db_version "$db") >= next )); then
+                continue
+            fi
+            echo "Error: Migration to schema version ${next} failed: ${result}" >&2
+            return 1
+        fi
+    done
+}
+
+# ──────────────────────────────────────────────
 # Commands
 # ──────────────────────────────────────────────
 
 cmd_init() {
     local db="$1"
     db_exec "$db" "PRAGMA journal_mode=WAL;" > /dev/null
-    db_exec "$db" "
-        CREATE TABLE IF NOT EXISTS tasks (
-            id           TEXT PRIMARY KEY,
-            state        TEXT NOT NULL DEFAULT 'queued'
-                         CHECK(state IN ('queued','running','completed','failed','paused')),
-            created_at   TEXT NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%S','now')),
-            scheduled_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%S','now')),
-            started_at   TEXT,
-            retry_count  INTEGER NOT NULL DEFAULT 0,
-            interval     INTEGER,
-            command      TEXT NOT NULL,
-            worker_pid   INTEGER
-        );
-    "
+    db_migrate "$db" || return 1
     echo "Initialized database: $db"
 }
 
@@ -525,6 +574,11 @@ main() {
 
     local cmd="$1"
     shift
+
+    # Upgrade an existing queue before any command but init (which creates it)
+    if [[ "$cmd" != "init" && -n "${1:-}" && -f "$1" ]]; then
+        db_migrate "$1" || exit 1
+    fi
 
     case "$cmd" in
         init)

@@ -565,6 +565,40 @@ test_scheduled_at_future() {
     assert_eq "future task not consumed" "queued" "$state"
 }
 
+test_schema_version_on_init() {
+    echo "TEST: init sets the schema version"
+    local db
+    db=$(new_db)
+    assert_eq "schema version is current" "1" "$("$SQLITE3" "$db" "PRAGMA user_version;")"
+}
+
+test_migrate_unversioned_db() {
+    echo "TEST: an unversioned database is upgraded"
+    local db="${TMPDIR_BASE}/legacy_$(date +%s%N).db3"
+    "$SQLITE3" "$db" "CREATE TABLE tasks (
+        id TEXT PRIMARY KEY, state TEXT NOT NULL DEFAULT 'queued',
+        created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%S','now')),
+        scheduled_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%S','now')),
+        started_at TEXT, retry_count INTEGER NOT NULL DEFAULT 0, interval INTEGER,
+        command TEXT NOT NULL, worker_pid INTEGER);
+        INSERT INTO tasks (id, command) VALUES ('old1', 'true');"
+    local output
+    output=$("$JPTQ" list "$db" 2>&1)
+    assert_contains "existing task kept" "old1" "$output"
+    assert_eq "schema version is current" "1" "$("$SQLITE3" "$db" "PRAGMA user_version;")"
+}
+
+test_newer_schema_refused() {
+    echo "TEST: a newer schema is refused"
+    local db
+    db=$(new_db)
+    "$SQLITE3" "$db" "PRAGMA user_version = 99;"
+    local output rc=0
+    output=$("$JPTQ" list "$db" 2>&1) || rc=$?
+    assert_eq "command fails" "1" "$rc"
+    assert_contains "error names the version" "schema version 99" "$output"
+}
+
 # ──────────────────────────────────────────────
 # Run all tests
 # ──────────────────────────────────────────────
@@ -598,6 +632,9 @@ test_duplicate_non_completed_still_errors
 test_sql_injection_prevention
 test_backoff_values
 test_scheduled_at_future
+test_schema_version_on_init
+test_migrate_unversioned_db
+test_newer_schema_refused
 
 echo ""
 echo "=== Results: ${PASS} passed, ${FAIL} failed ==="

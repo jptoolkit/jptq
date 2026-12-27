@@ -231,3 +231,7 @@ Each task in the SQLite database has the following columns:
 | `interval`     | INTEGER | Recurrence interval in minutes (NULL for one-time tasks) |
 | `command`      | TEXT    | Shell command to execute                         |
 | `worker_pid`   | INTEGER | PID of the worker currently executing the task   |
+
+### Schema version
+
+The schema version is stored in SQLite's `PRAGMA user_version`. Every command first upgrades an older queue database to the current version, so updating jptq needs no manual step. A database with a newer version than jptq supports is refused with an error; upgrade jptq then.
